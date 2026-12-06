@@ -11,7 +11,7 @@ $worker = {
     $ErrorActionPreference = 'Stop'
     function Invoke-Pktmon {
         $message = & $Pktmon @args 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "Pktmon $($args[0]) failed: $($message -join "`n")`nCheck pktmon status before retrying. Files: $folder" }
+        if ($LASTEXITCODE -ne 0) { throw "Pktmon $($args[0]) failed: $($message -join "`n")`nCheck pktmon status before retrying. Files: $work" }
     }
     function Read-Packets($Path, $FlowPath) {
         if ([IO.FileInfo]::new($Path).Length -gt 67108864) { throw 'Capture exceeds the 64 MB analysis limit.' }
@@ -77,18 +77,25 @@ $worker = {
         } } finally { $writer.Dispose() }
         [IO.File]::Move($FlowPath + '.partial', $FlowPath)
     }
-    $capturing = $false; $client = $null
-    $folder = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) ('TcpHandshake-' + [guid]::NewGuid().ToString('N'))
-    $etl, $pcap, $flow = 'capture.etl', 'capture.pcapng', 'flow.pcapng' | ForEach-Object { Join-Path $folder $_ }
-    try {
-        $null = New-Item -ItemType Directory -Path $folder
+    function New-PrivateFolder($Path) {
+        $null = New-Item -ItemType Directory -Path $Path
         $acl = [Security.AccessControl.DirectorySecurity]::new()
         $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value + ')')
-        Set-Acl -LiteralPath $folder -AclObject $acl
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+    $capturing = $false; $client = $null
+    $name = 'synack-check-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fff')
+    $work = Join-Path ([IO.Path]::GetTempPath()) $name
+    $folder = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) $name
+    $etl, $pcap = 'capture.etl', 'capture.pcapng' | ForEach-Object { Join-Path $work $_ }
+    $flow = Join-Path $folder 'flow.pcapng'
+    try {
+        New-PrivateFolder $work
         try {
             $client = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
             Import-Module (Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\Modules\NetTCPIP\NetTCPIP.psd1')
             $localAddress = Find-NetRoute -RemoteIPAddress $Target | Where-Object IPAddress | Select-Object -ExpandProperty IPAddress -First 1
+            if (-not $localAddress) { throw "No IPv4 route to $Target." }
             if ($localAddress -eq $Target) { throw 'Choose another computer; local connections may bypass the NIC capture.' }
             $client.Client.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Parse($localAddress), 0))
             $localPort = $client.Client.LocalEndPoint.Port
@@ -104,6 +111,7 @@ $worker = {
             finally { if ($client) { $client.Dispose() } }
         }
         Invoke-Pktmon etl2pcap $etl --out $pcap
+        New-PrivateFolder $folder
         $packets = @(Read-Packets $pcap $flow)
         $syn = $packets | Where-Object { $_.Outbound -and ($_.Flags -band 0x17) -eq 2 } | Select-Object -First 1
         $synAck = $packets | Where-Object {
@@ -125,10 +133,16 @@ $worker = {
             $flags = for ($bit = 0; $bit -lt 8; $bit++) { if ($packet.Flags -band (1 -shl $bit)) { @('FIN', 'SYN', 'RST', 'PSH', 'ACK', 'URG', 'ECE', 'CWR')[$bit] } }
             $lines += '{0,3} {1,-3} {2,-15} SEQ={3} ACK={4}' -f $packet.Index, @('IN', 'OUT')[[int]$packet.Outbound], ($flags -join ','), $packet.Sequence, $packet.Ack
         }
-        $lines += '', "Capture     $flow"
-        $lines -join "`r`n"
+        $lines += '', "Saved       $folder"
+        $text = $lines -join "`r`n"
+        [IO.File]::WriteAllText((Join-Path $folder 'result.txt'), $text)
+        $text
     } finally {
-        if (-not $capturing) { foreach ($file in @($etl, $pcap, ($flow + '.partial'))) { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file } } }
+        if (-not $capturing) {
+            if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse }
+            if (Test-Path -LiteralPath ($flow + '.partial')) { Remove-Item -LiteralPath ($flow + '.partial') }
+            if ((Test-Path -LiteralPath $folder) -and -not (Get-ChildItem -LiteralPath $folder -Force)) { Remove-Item -LiteralPath $folder }
+        }
     }
 }
 [xml]$xaml = @'
