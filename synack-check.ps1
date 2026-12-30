@@ -38,7 +38,8 @@ $worker = {
             if ($type -ne 6) { continue }
             if ($length -lt 32) { throw 'Invalid packet block.' }
             $interface = [BitConverter]::ToUInt32($bytes, $offset + 8)
-            if ($interface -ge $links.Count -or $links[$interface] -ne 1) { throw 'Only Ethernet captures are supported.' }
+            if ($interface -ge $links.Count) { throw 'Invalid capture interface.' }
+            if ($links[$interface] -ne 1) { continue }
             $size = [BitConverter]::ToUInt32($bytes, $offset + 20)
             $originalSize = [BitConverter]::ToUInt32($bytes, $offset + 24)
             if ($size -gt $length - 32 -or $size -gt $originalSize) { throw 'Invalid captured packet length.' }
