@@ -13,69 +13,95 @@ $worker = {
         $message = & $Pktmon @args 2>&1
         if ($LASTEXITCODE -ne 0) { throw "Pktmon $($args[0]) failed: $($message -join "`n")`nCheck pktmon status before retrying. Files: $work" }
     }
+    function Read-ExactBytes($Stream, [byte[]]$Buffer, [int]$Offset, [int]$Count) {
+        $read = 0
+        while ($read -lt $Count) {
+            $n = $Stream.Read($Buffer, $Offset + $read, $Count - $read)
+            if ($n -le 0) { return $read }
+            $read += $n
+        }
+        return $read
+    }
     function Read-Packets($Path, $FlowPath) {
-        if ([IO.FileInfo]::new($Path).Length -gt 67108864) { throw 'Capture exceeds the 64 MB analysis limit.' }
-        $bytes = [IO.File]::ReadAllBytes($Path)
-        if ($bytes.Length -lt 28 -or [BitConverter]::ToUInt32($bytes, 0) -ne 0x0A0D0D0A) { throw 'Invalid capture section.' }
+        $fileLen = [IO.FileInfo]::new($Path).Length
+        if ($fileLen -gt 67108864) { throw 'Capture exceeds the 64 MB analysis limit.' }
+        if ($fileLen -lt 28) { throw 'Invalid capture section.' }
         $links = [Collections.Generic.List[uint16]]::new()
         $matched = 0
+        $reader = [IO.File]::OpenRead($Path)
         $writer = [IO.File]::Open($FlowPath + '.partial', [IO.FileMode]::CreateNew)
-        try { for ($offset = 0; $offset -lt $bytes.Length; $offset += $length) {
-            if ($bytes.Length - $offset -lt 12) { throw 'Truncated capture block.' }
-            $type = [BitConverter]::ToUInt32($bytes, $offset)
-            $length = [BitConverter]::ToUInt32($bytes, $offset + 4)
-            if ($length -lt 12 -or $length % 4 -or $length -gt $bytes.Length - $offset) { throw 'Invalid capture block.' }
-            if ([BitConverter]::ToUInt32($bytes, $offset + $length - 4) -ne $length) { throw 'Invalid capture block trailer.' }
-            if ($type -eq 0x0A0D0D0A) {
-                if ($length -lt 28 -or [BitConverter]::ToUInt32($bytes, $offset + 8) -ne 0x1A2B3C4D -or [BitConverter]::ToUInt16($bytes, $offset + 12) -ne 1) { throw 'Unsupported capture section.' }
-                $links.Clear()
-            }
-            if ($type -eq 1) {
-                if ($length -lt 20) { throw 'Invalid capture interface.' }
-                $links.Add([BitConverter]::ToUInt16($bytes, $offset + 8))
-            }
-            if ($type -in @(1, 0x0A0D0D0A)) { $writer.Write($bytes, $offset, $length) }
-            if ($type -ne 6) { continue }
-            if ($length -lt 32) { throw 'Invalid packet block.' }
-            $interface = [BitConverter]::ToUInt32($bytes, $offset + 8)
-            if ($interface -ge $links.Count) { throw 'Invalid capture interface.' }
-            if ($links[$interface] -ne 1) { continue }
-            $size = [BitConverter]::ToUInt32($bytes, $offset + 20)
-            $originalSize = [BitConverter]::ToUInt32($bytes, $offset + 24)
-            if ($size -gt $length - 32 -or $size -gt $originalSize) { throw 'Invalid captured packet length.' }
-            $start = $offset + 28
-            $end = $start + $size
-            if ($size -lt 14) { continue }
-            $ip = $start + 14
-            $etherType = $bytes[$ip - 2] * 256 + $bytes[$ip - 1]
-            while ($etherType -in @(0x8100, 0x88A8) -and $ip + 4 -le $end) {
-                $ip += 4
+        try {
+            $hdr = New-Object byte[] 8
+            $position = [int64]0
+            $firstBlock = $true
+            while ($position -lt $fileLen) {
+                $remaining = $fileLen - $position
+                if ($remaining -lt 12) { throw 'Truncated capture block.' }
+                if ((Read-ExactBytes $reader $hdr 0 8) -ne 8) { throw 'Truncated capture block.' }
+                $type = [BitConverter]::ToUInt32($hdr, 0)
+                $length = [BitConverter]::ToUInt32($hdr, 4)
+                if ($firstBlock -and $type -ne 0x0A0D0D0A) { throw 'Invalid capture section.' }
+                $firstBlock = $false
+                if ($length -lt 12 -or $length % 4 -or $length -gt $remaining) { throw 'Invalid capture block.' }
+                $bytes = New-Object byte[] $length
+                [Array]::Copy($hdr, 0, $bytes, 0, 8)
+                if ((Read-ExactBytes $reader $bytes 8 ($length - 8)) -ne ($length - 8)) { throw 'Truncated capture block.' }
+                $position += $length
+                if ([BitConverter]::ToUInt32($bytes, $length - 4) -ne $length) { throw 'Invalid capture block trailer.' }
+                if ($type -eq 0x0A0D0D0A) {
+                    if ($length -lt 28 -or [BitConverter]::ToUInt32($bytes, 8) -ne 0x1A2B3C4D -or [BitConverter]::ToUInt16($bytes, 12) -ne 1) { throw 'Unsupported capture section.' }
+                    $links.Clear()
+                }
+                if ($type -eq 1) {
+                    if ($length -lt 20) { throw 'Invalid capture interface.' }
+                    $links.Add([BitConverter]::ToUInt16($bytes, 8))
+                }
+                if ($type -in @(1, 0x0A0D0D0A)) { $writer.Write($bytes, 0, $length) }
+                if ($type -ne 6) { continue }
+                if ($length -lt 32) { throw 'Invalid packet block.' }
+                $interface = [BitConverter]::ToUInt32($bytes, 8)
+                if ($interface -ge $links.Count) { throw 'Invalid capture interface.' }
+                if ($links[$interface] -ne 1) { continue }
+                $size = [BitConverter]::ToUInt32($bytes, 20)
+                $originalSize = [BitConverter]::ToUInt32($bytes, 24)
+                if ($size -gt $length - 32 -or $size -gt $originalSize) { throw 'Invalid captured packet length.' }
+                $start = 28
+                $end = $start + $size
+                if ($size -lt 14) { continue }
+                $ip = $start + 14
                 $etherType = $bytes[$ip - 2] * 256 + $bytes[$ip - 1]
+                while ($etherType -in @(0x8100, 0x88A8) -and $ip + 4 -le $end) {
+                    $ip += 4
+                    $etherType = $bytes[$ip - 2] * 256 + $bytes[$ip - 1]
+                }
+                if ($etherType -ne 0x0800 -or $ip + 20 -gt $end -or ($bytes[$ip] -shr 4) -ne 4) { continue }
+                $header = ($bytes[$ip] -band 15) * 4
+                $total = $bytes[$ip + 2] * 256 + $bytes[$ip + 3]
+                if ($header -lt 20 -or $ip + $total -gt $start + $originalSize -or $bytes[$ip + 9] -ne 6) { continue }
+                if (($bytes[$ip + 6] * 256 + $bytes[$ip + 7]) -band 0x3FFF) { continue }
+                $tcp = $ip + $header
+                if ($tcp + 20 -gt $end) { continue }
+                $tcpHeader = ($bytes[$tcp + 12] -shr 4) * 4
+                if ($tcpHeader -lt 20 -or $total -lt $header + $tcpHeader -or $tcp + $tcpHeader -gt $end) { continue }
+                $source = $bytes[($ip + 12)..($ip + 15)] -join '.'
+                $destination = $bytes[($ip + 16)..($ip + 19)] -join '.'
+                $sourcePort = $bytes[$tcp] * 256 + $bytes[$tcp + 1]
+                $destinationPort = $bytes[$tcp + 2] * 256 + $bytes[$tcp + 3]
+                $outbound = $source -eq $localAddress -and $sourcePort -eq $localPort -and $destination -eq $Target -and $destinationPort -eq $Port
+                if (-not $outbound -and -not ($source -eq $Target -and $sourcePort -eq $Port -and $destination -eq $localAddress -and $destinationPort -eq $localPort)) { continue }
+                if (++$matched -gt 512) { throw 'More than 512 matching packets; analysis stopped.' }
+                $sequence = [uint64]$bytes[$tcp + 4] * 16777216 + $bytes[$tcp + 5] * 65536 + $bytes[$tcp + 6] * 256 + $bytes[$tcp + 7]
+                $ack = [uint64]$bytes[$tcp + 8] * 16777216 + $bytes[$tcp + 9] * 65536 + $bytes[$tcp + 10] * 256 + $bytes[$tcp + 11]
+                [pscustomobject]@{
+                    Outbound = $outbound; Flags = $bytes[$tcp + 13]; Sequence = $sequence; Ack = $ack; Index = $matched
+                    Next = ($sequence + $total - $header - $tcpHeader + [int][bool]($bytes[$tcp + 13] -band 2)) % 4294967296
+                }
+                $writer.Write($bytes, 0, $length)
             }
-            if ($etherType -ne 0x0800 -or $ip + 20 -gt $end -or ($bytes[$ip] -shr 4) -ne 4) { continue }
-            $header = ($bytes[$ip] -band 15) * 4
-            $total = $bytes[$ip + 2] * 256 + $bytes[$ip + 3]
-            if ($header -lt 20 -or $ip + $total -gt $start + $originalSize -or $bytes[$ip + 9] -ne 6) { continue }
-            if (($bytes[$ip + 6] * 256 + $bytes[$ip + 7]) -band 0x3FFF) { continue }
-            $tcp = $ip + $header
-            if ($tcp + 20 -gt $end) { continue }
-            $tcpHeader = ($bytes[$tcp + 12] -shr 4) * 4
-            if ($tcpHeader -lt 20 -or $total -lt $header + $tcpHeader -or $tcp + $tcpHeader -gt $end) { continue }
-            $source = $bytes[($ip + 12)..($ip + 15)] -join '.'
-            $destination = $bytes[($ip + 16)..($ip + 19)] -join '.'
-            $sourcePort = $bytes[$tcp] * 256 + $bytes[$tcp + 1]
-            $destinationPort = $bytes[$tcp + 2] * 256 + $bytes[$tcp + 3]
-            $outbound = $source -eq $localAddress -and $sourcePort -eq $localPort -and $destination -eq $Target -and $destinationPort -eq $Port
-            if (-not $outbound -and -not ($source -eq $Target -and $sourcePort -eq $Port -and $destination -eq $localAddress -and $destinationPort -eq $localPort)) { continue }
-            if (++$matched -gt 512) { throw 'More than 512 matching packets; analysis stopped.' }
-            $sequence = [uint64]$bytes[$tcp + 4] * 16777216 + $bytes[$tcp + 5] * 65536 + $bytes[$tcp + 6] * 256 + $bytes[$tcp + 7]
-            $ack = [uint64]$bytes[$tcp + 8] * 16777216 + $bytes[$tcp + 9] * 65536 + $bytes[$tcp + 10] * 256 + $bytes[$tcp + 11]
-            [pscustomobject]@{
-                Outbound = $outbound; Flags = $bytes[$tcp + 13]; Sequence = $sequence; Ack = $ack; Index = $matched
-                Next = ($sequence + $total - $header - $tcpHeader + [int][bool]($bytes[$tcp + 13] -band 2)) % 4294967296
-            }
-            $writer.Write($bytes, $offset, $length)
-        } } finally { $writer.Dispose() }
+        } finally {
+            $writer.Dispose()
+            $reader.Dispose()
+        }
         [IO.File]::Move($FlowPath + '.partial', $FlowPath)
     }
     function New-PrivateFolder($Path) {
@@ -87,7 +113,8 @@ $worker = {
     $capturing = $false; $client = $null
     $name = 'synack-check-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fff')
     $work = Join-Path ([IO.Path]::GetTempPath()) $name
-    $folder = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) $name
+    $desktopRoot = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'synack-check'
+    $folder = Join-Path $desktopRoot $name
     $etl, $pcap = 'capture.etl', 'capture.pcapng' | ForEach-Object { Join-Path $work $_ }
     $flow = Join-Path $folder 'flow.pcapng'
     try {
@@ -112,6 +139,7 @@ $worker = {
             finally { if ($client) { $client.Dispose() } }
         }
         Invoke-Pktmon etl2pcap $etl --out $pcap
+        if (-not (Test-Path -LiteralPath $desktopRoot)) { New-PrivateFolder $desktopRoot }
         New-PrivateFolder $folder
         $packets = @(Read-Packets $pcap $flow)
         $syn = $packets | Where-Object { $_.Outbound -and ($_.Flags -band 0x17) -eq 2 } | Select-Object -First 1

@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify PowerShell AST, XAML and PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $script = (Resolve-Path '.\synack-check.ps1').Path
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          $raw = Get-Content -Raw -LiteralPath $script
+          if ($raw -match "(?s)<Window\b.*?</Window>") {
+            [void][xml]$Matches[0]
+          }
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser
+          }
+          Invoke-ScriptAnalyzer -Path $script -Severity Error -EnableExit
